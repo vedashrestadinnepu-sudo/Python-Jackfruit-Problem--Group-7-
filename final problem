@@ -1,0 +1,634 @@
+import wx
+import csv
+import os
+import cv2
+import threading
+from google import genai
+from google.genai import types
+from PIL import Image, ImageDraw
+import math
+
+# ---------- CONFIG ----------
+# Your API key
+MODEL_NAME = "gemini-2.5-flash"  # Updated model name
+CSV_PATH = "food.csv"
+LOGO_PATH = "caloriescan_logo.png"
+
+# Colors
+BG_MAIN = "#0F172A"
+CARD_BG = "#111827"
+BTN_SCAN = "#22C55E"
+BTN_SEARCH = "#3B82F6"
+TEXT_MAIN = "#F9FAFB"
+TEXT_MUTED = "#9CA3AF"
+ERROR_COL = "#F97373"
+SUCCESS = "#4ADE80"
+
+
+# ---------- LOGO CREATION ----------
+def create_app_logo():
+    try:
+        # Create 512x512 image
+        size = 512
+        img = Image.new('RGBA', (size, size), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        
+        # Background gradient circle
+        center = size // 2
+        for radius in range(200, 0, -20):
+            alpha = int(80 * (radius / 200))
+            color = (34, 197, 94, alpha)  # #22C55E with alpha
+            draw.ellipse(
+                [(center - radius, center - radius), 
+                 (center + radius, center + radius)], 
+                outline=color, 
+                width=3
+            )
+        
+        # Main scanner circle
+        main_radius = 150
+        draw.ellipse(
+            [(center - main_radius, center - main_radius),
+             (center + main_radius, center + main_radius)],
+            fill='#0F172A',
+            outline='#22C55E',
+            width=8
+        )
+        
+        # Scanning line (radar effect)
+        for angle in range(0, 180, 15):
+            rad = math.radians(angle)
+            x = center + main_radius * math.cos(rad)
+            y = center + main_radius * math.sin(rad)
+            draw.line([(center, center), (x, y)], fill='#3B82F6', width=3)
+        
+        # Dark Apple Icon
+        apple_size = 75
+        apple_x = center - apple_size // 2
+        apple_y = center - apple_size // 2 + 10
+        
+        # Apple colors for dark theme
+        APPLE_RED = (120, 30, 30)
+        APPLE_SHADOW = (80, 20, 20)
+        STEM_BROWN = (90, 60, 30)
+        LEAF_GREEN = (30, 80, 30)
+        
+        # Draw main apple shape
+        draw.ellipse(
+            [(apple_x, apple_y),
+             (apple_x + apple_size, apple_y + apple_size)],
+            fill=APPLE_RED,
+            outline=(100, 25, 25),
+            width=3
+        )
+        
+        # Add subtle shadow
+        shadow_size = apple_size - 10
+        shadow_x = apple_x + 5
+        shadow_y = apple_y + 5
+        draw.ellipse(
+            [(shadow_x, shadow_y),
+             (shadow_x + shadow_size, shadow_y + shadow_size)],
+            fill=APPLE_SHADOW,
+            outline=(70, 18, 18),
+            width=2
+        )
+        
+        # Apple stem
+        stem_height = 20
+        stem_x = center - 3
+        stem_y = apple_y - 5
+        draw.line(
+            [(stem_x, stem_y),
+             (stem_x, stem_y + stem_height)],
+            fill=STEM_BROWN,
+            width=6
+        )
+        
+        # Apple leaf
+        leaf_points = [
+            (stem_x + 2, stem_y + 5),
+            (stem_x + 15, stem_y - 8),
+            (stem_x + 8, stem_y + 10)
+        ]
+        draw.polygon(leaf_points, fill=LEAF_GREEN)
+        
+        # AI circuit dots around the scanner
+        circuit_radius = 180
+        for angle in range(0, 360, 45):
+            rad = math.radians(angle)
+            x = center + circuit_radius * math.cos(rad)
+            y = center + circuit_radius * math.sin(rad)
+            draw.ellipse(
+                [(x - 6, y - 6), (x + 6, y + 6)],
+                fill='#22C55E'
+            )
+        
+        # Save the logo
+        img.save(LOGO_PATH, 'PNG')
+        print(f"✓ Logo created: {LOGO_PATH}")
+        return True
+    except Exception as e:
+        print(f"✗ Failed to create logo: {e}")
+        return False
+
+
+# ---------- BACKEND: CSV + GEMINI ----------
+
+def load_food_data(filepath):
+    """Loads CSV data into a dictionary - HANDLES DUPLICATES"""
+    data = {}
+    if not os.path.exists(filepath):
+        print(f"Error: CSV file '{filepath}' not found")
+        return None
+
+    try:
+        with open(filepath, mode='r', newline='', encoding='utf-8') as file:
+            reader = csv.DictReader(file)
+            
+            if reader.fieldnames is None:
+                print("Error: CSV file is empty or has no headers")
+                return {}
+            
+            row_count = 0
+            loaded_count = 0
+            skipped_count = 0
+            duplicate_count = 0
+            
+            for row in reader:
+                row_count += 1
+                
+                food_name = row.get('Food')
+                serving = row.get('Serving')
+                calories = row.get('Calories')
+                
+                if food_name is None or calories is None:
+                    skipped_count += 1
+                    continue
+                
+                food_name = str(food_name).strip().lower()
+                calories = str(calories).strip()
+                
+                if not food_name or not calories:
+                    skipped_count += 1
+                    continue
+                
+                if serving is None:
+                    serving = "1 serving"
+                else:
+                    serving = str(serving).strip()
+                
+                # Handle duplicates by appending number
+                original_name = food_name
+                counter = 1
+                while food_name in data:
+                    duplicate_count += 1
+                    food_name = f"{original_name}_{counter}"
+                    counter += 1
+                
+                data[food_name] = (serving, calories)
+                loaded_count += 1
+        
+        print(f"📊 CSV Analysis:")
+        print(f"  Total rows processed: {row_count}")
+        print(f"  ✓ Successfully loaded: {loaded_count} items")
+        print(f"  ⚠ Skipped (invalid): {skipped_count} rows")
+        print(f"  🔄 Duplicates handled: {duplicate_count} items")
+        
+        return data
+        
+    except Exception as e:
+        print(f"Error loading CSV: {e}")
+        return {}
+
+
+def create_sample_csv():
+    """Create a sample CSV file if it doesn't exist"""
+    sample_data = [
+        ['Food', 'Serving', 'Calories'],
+        ['apple', '1 apple (182 g)', '95'],
+        ['banana', '1 banana (125 g)', '111'],
+        ['pizza', '1 slice (102 g)', '272'],
+        ['rice', '1 cup (150g)', '205'],
+        ['roti', '1 roti (40g)', '120']
+    ]
+    
+    try:
+        with open(CSV_PATH, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f)
+            writer.writerows(sample_data)
+        print(f"✓ Created sample {CSV_PATH} with {len(sample_data)-1} food items")
+        return True
+    except Exception as e:
+        print(f"✗ Failed to create sample CSV: {e}")
+        return False
+
+
+FOOD_DB = load_food_data(CSV_PATH)
+
+
+def get_gemini_prediction(image_bytes):
+    """Sends image to Google Gemini AI"""
+    try:
+        client = genai.Client(api_key=API_KEY)
+
+        image_part = types.Part.from_bytes(
+            data=image_bytes,
+            mime_type="image/jpeg"
+        )
+
+        prompt = "What food is this? One word only."
+
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=[prompt, image_part],
+        )
+        return response.text.strip()
+    except Exception as e:
+        print(f"Gemini API Error: {e}")
+        return None
+
+
+# ---------- GUI ----------
+
+class CalorieApp(wx.Frame):
+    def __init__(self):
+        super().__init__(None, title="CalorieScan", size=(430, 650))
+        
+        if not os.path.exists(LOGO_PATH):
+            print("Logo not found, creating one...")
+            create_app_logo()
+        
+        global FOOD_DB
+        if FOOD_DB is None or not FOOD_DB:
+            wx.MessageBox(
+                f"Could not load food data from '{CSV_PATH}'.\nPlease check the CSV file format.",
+                "Error",
+                wx.ICON_ERROR
+            )
+            self.Destroy()
+            return
+
+        self.init_ui()
+        self.Centre()
+        self.Show()
+
+    def scale_bitmap(self, bmp, width, height):
+        """Scale bitmap to specified dimensions"""
+        img = bmp.ConvertToImage()
+        img = img.Scale(width, height, wx.IMAGE_QUALITY_HIGH)
+        return wx.Bitmap(img)
+
+    def init_ui(self):
+        """Initialize the user interface"""
+        panel = wx.Panel(self)
+        panel.SetBackgroundColour(BG_MAIN)
+
+        vbox = wx.BoxSizer(wx.VERTICAL)
+
+        # LOGO SECTION
+        logo_section = self.create_logo_section(panel)
+        if logo_section:
+            vbox.Add(logo_section, 0, wx.TOP | wx.ALIGN_CENTER_HORIZONTAL, 10)
+        else:
+            self.add_text_logo(panel, vbox)
+
+        # MAIN CARD
+        card = self.create_main_card(panel)
+        vbox.Add(card, 1, wx.EXPAND | wx.ALL, 20)
+
+        panel.SetSizer(vbox)
+
+    def create_logo_section(self, parent):
+        """Create the logo section of the UI"""
+        if os.path.exists(LOGO_PATH):
+            try:
+                bmp = wx.Bitmap(LOGO_PATH, wx.BITMAP_TYPE_PNG)
+                bmp = self.scale_bitmap(bmp, 160, 160)
+                
+                logo_panel = wx.Panel(parent)
+                logo_panel.SetBackgroundColour(BG_MAIN)
+                logo_sizer = wx.BoxSizer(wx.VERTICAL)
+                
+                logo_bitmap = wx.StaticBitmap(logo_panel, bitmap=bmp)
+                logo_sizer.Add(logo_bitmap, 0, wx.ALIGN_CENTER_HORIZONTAL)
+                
+                title = wx.StaticText(logo_panel, label="CALORIESCAN")
+                title.SetFont(wx.Font(20, wx.FONTFAMILY_SWISS,
+                                    wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+                title.SetForegroundColour(TEXT_MAIN)
+                logo_sizer.Add(title, 0, wx.TOP | wx.ALIGN_CENTER_HORIZONTAL, 10)
+                
+                subtitle = wx.StaticText(logo_panel, label="AI powered calorie estimator")
+                subtitle.SetFont(wx.Font(9, wx.FONTFAMILY_SWISS,
+                                       wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+                subtitle.SetForegroundColour(TEXT_MUTED)
+                logo_sizer.Add(subtitle, 0, wx.TOP | wx.ALIGN_CENTER_HORIZONTAL, 4)
+                
+                logo_panel.SetSizer(logo_sizer)
+                return logo_panel
+                
+            except Exception as e:
+                print(f"Failed to load logo: {e}")
+                return None
+        return None
+
+    def add_text_logo(self, parent, sizer):
+        """Fallback text-based logo"""
+        title = wx.StaticText(parent, label="CALORIESCAN")
+        title.SetFont(wx.Font(24, wx.FONTFAMILY_SWISS,
+                            wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        title.SetForegroundColour(TEXT_MAIN)
+        sizer.Add(title, 0, wx.TOP | wx.ALIGN_CENTER_HORIZONTAL, 30)
+
+        subtitle = wx.StaticText(parent, label="AI powered calorie estimator")
+        subtitle.SetFont(wx.Font(11, wx.FONTFAMILY_SWISS,
+                               wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+        subtitle.SetForegroundColour(TEXT_MUTED)
+        sizer.Add(subtitle, 0, wx.TOP | wx.ALIGN_CENTER_HORIZONTAL, 6)
+
+        sizer.AddSpacer(10)
+
+    def create_main_card(self, parent):
+        """Create the main card with controls"""
+        card = wx.Panel(parent)
+        card.SetBackgroundColour(CARD_BG)
+        card_sizer = wx.BoxSizer(wx.VERTICAL)
+
+        # Search box
+        self.txt_search = wx.TextCtrl(card, style=wx.TE_PROCESS_ENTER)
+        self.txt_search.SetHint("Enter food name (e.g., apple)")
+        self.txt_search.SetBackgroundColour("#020617")
+        self.txt_search.SetForegroundColour(TEXT_MAIN)
+        self.txt_search.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, 
+                                      wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+        self.txt_search.Bind(wx.EVT_TEXT_ENTER, self.on_search)
+        card_sizer.Add(self.txt_search, 0, wx.EXPAND | wx.ALL, 12)
+
+        # Buttons row
+        btn_row = wx.BoxSizer(wx.HORIZONTAL)
+
+        btn_scan = wx.Button(card, label="📷 SCAN FOOD", size=(160, 45))
+        btn_scan.SetBackgroundColour(BTN_SCAN)
+        btn_scan.SetForegroundColour("white")
+        btn_scan.SetFont(wx.Font(11, wx.FONTFAMILY_SWISS,
+                               wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        btn_scan.Bind(wx.EVT_BUTTON, self.on_scan_click)
+        btn_row.Add(btn_scan, 1, wx.ALL, 8)
+
+        btn_search = wx.Button(card, label="🔍 SEARCH", size=(160, 45))
+        btn_search.SetBackgroundColour(BTN_SEARCH)
+        btn_search.SetForegroundColour("white")
+        btn_search.SetFont(wx.Font(11, wx.FONTFAMILY_SWISS,
+                                 wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
+        btn_search.Bind(wx.EVT_BUTTON, self.on_search)
+        btn_row.Add(btn_search, 1, wx.ALL, 8)
+
+        card_sizer.Add(btn_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 4)
+
+        # Result label
+        self.lbl_result = wx.StaticText(
+            card,
+            label=f"Ready to scan or search.\nDatabase has {len(FOOD_DB)} food items.\n\n"
+                  f"Use camera or type food name.",
+            style=wx.ALIGN_CENTER
+        )
+        self.lbl_result.SetFont(wx.Font(12, wx.FONTFAMILY_SWISS,
+                                      wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+        self.lbl_result.SetForegroundColour(TEXT_MUTED)
+        self.lbl_result.Wrap(350)
+        card_sizer.Add(self.lbl_result, 1, wx.EXPAND | wx.ALL, 20)
+
+        card.SetSizer(card_sizer)
+        return card
+
+    # ---------- EVENT HANDLERS ----------
+
+    def on_search(self, event):
+        """Handle search button press or Enter key"""
+        name = self.txt_search.GetValue().strip().lower()
+        if not name:
+            wx.MessageBox("Please enter a food name first", "Info", wx.OK | wx.ICON_INFORMATION)
+            return
+        self.perform_search(name)
+
+    def on_scan_click(self, event):
+        """Handle scan button press"""
+        th = threading.Thread(target=self.run_camera_logic)
+        th.daemon = True
+        th.start()
+
+    def run_camera_logic(self):
+        """Runs the Camera Logic"""
+        wx.CallAfter(self.update_result, "Opening Camera...", wx.WHITE)
+        
+        cap = cv2.VideoCapture(0)
+        if not cap.isOpened():
+            wx.CallAfter(self.show_error, "Cannot open webcam", "Error")
+            return
+
+        frame_captured = None
+
+        while True:
+            ret, frame = cap.read()
+            if not ret: 
+                break
+
+            cv2.putText(frame, "SPACE: Scan", (10, 30), 
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            cv2.putText(frame, "ESC: Exit", (10, 60), 
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+            
+            cv2.imshow("CalorieScan - Camera", frame)
+            
+            key = cv2.waitKey(1) & 0xFF
+            
+            if key == 27:  # ESC
+                break
+            elif key == 32:  # SPACE
+                frame_captured = frame
+                break
+        
+        cap.release()
+        cv2.destroyAllWindows()
+
+        if frame_captured is not None:
+            self.process_image(frame_captured)
+        else:
+            wx.CallAfter(self.update_result, "Scan cancelled.", wx.BLACK)
+
+    def process_image(self, frame):
+        """Process the captured image with Gemini AI"""
+        wx.CallAfter(self.update_result, "AI is analyzing...", wx.WHITE)
+        
+        success, buffer = cv2.imencode(".jpg", frame)
+        if not success:
+            wx.CallAfter(self.update_result, "Image encoding failed", wx.RED)
+            return
+        
+        image_bytes = buffer.tobytes()
+        detected_name = get_gemini_prediction(image_bytes)
+        
+        if detected_name:
+            wx.CallAfter(self.perform_search, detected_name)
+        else:
+            wx.CallAfter(self.update_result, "AI Error. Try again.", wx.RED)
+
+    def perform_search(self, search_term):
+        """Search for food in database"""
+        # Set the search box text
+        self.txt_search.SetValue(search_term)
+        
+        clean_term = search_term.strip().lower()
+        
+        # 1. Try exact match first (including duplicates)
+        exact_matches = []
+        for food_name in FOOD_DB.keys():
+            # Remove _1, _2, _3 suffix for matching
+            base_name = food_name.split('_')[0]
+            if base_name == clean_term:
+                exact_matches.append(food_name)
+        
+        if exact_matches:
+            # Use the first exact match
+            food_name = exact_matches[0]
+            serving, calories = FOOD_DB[food_name]
+            
+            res = f"✅ ITEM FOUND\n\n"
+            res += f"🍽️  Food: {search_term.title()}\n"
+            res += f"📏 Serving: {serving}\n"
+            res += f"🔥 Calories: {calories}\n\n"
+            if len(exact_matches) > 1:
+                res += f"Note: Found {len(exact_matches)} variations of this item\n"
+            res += f"Database: {len(FOOD_DB)} food items"
+            
+            self.update_result(res, wx.Colour(0, 200, 0))
+            return
+
+        # 2. Try partial match
+        partial_matches = []
+        for food_name in FOOD_DB.keys():
+            if clean_term in food_name:
+                partial_matches.append(food_name)
+        
+        if partial_matches:
+            res = f"🔍 RELATED ITEMS\n\n"
+            res += f"Search: '{search_term.title()}'\n"
+            res += f"Found {len(partial_matches)} related items:\n\n"
+            
+            count = 0
+            for food_name in partial_matches[:5]:
+                count += 1
+                serving, calories = FOOD_DB[food_name]
+                # Clean up name for display
+                display_name = food_name.split('_')[0].title()
+                res += f"{count}. {display_name}\n"
+                res += f"   Serving: {serving}\n"
+                res += f"   Calories: {calories}\n\n"
+            
+            if len(partial_matches) > 5:
+                res += f"... and {len(partial_matches) - 5} more\n\n"
+            
+            res += f"Database: {len(FOOD_DB)} food items"
+            
+            self.update_result(res, wx.Colour(255, 165, 0))
+        else:
+            # Try searching for similar items
+            similar = []
+            search_words = clean_term.split()
+            for food_name in FOOD_DB.keys():
+                base_name = food_name.split('_')[0]
+                if any(word in base_name for word in search_words if len(word) > 2):
+                    similar.append(food_name)
+            
+            if similar:
+                res = f"🔍 SIMILAR ITEMS\n\n"
+                res += f"Search: '{search_term.title()}'\n"
+                res += f"Found {len(similar)} similar items:\n\n"
+                
+                for food_name in similar[:3]:
+                    serving, calories = FOOD_DB[food_name]
+                    display_name = food_name.split('_')[0].title()
+                    res += f"• {display_name}: {serving}, {calories} cal\n"
+                
+                res += f"\nDatabase: {len(FOOD_DB)} food items"
+                self.update_result(res, wx.Colour(255, 200, 0))
+            else:
+                res = f"❌ NOT FOUND\n\n"
+                res += f"'{search_term.title()}' not in database.\n\n"
+                res += f"Try: apple, banana, pizza, burger, etc.\n"
+                res += f"Database: {len(FOOD_DB)} food items"
+                self.update_result(res, wx.RED)
+
+    def update_result(self, text, color_obj):
+        """Update the result label"""
+        self.lbl_result.SetLabel(text)
+        self.lbl_result.SetForegroundColour(color_obj)
+        
+        if len(text) > 150:
+            self.lbl_result.SetFont(wx.Font(10, wx.FONTFAMILY_SWISS,
+                                          wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+        else:
+            self.lbl_result.SetFont(wx.Font(12, wx.FONTFAMILY_SWISS,
+                                          wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+        self.Layout()
+
+    def show_error(self, message, title):
+        """Show error message"""
+        wx.MessageBox(message, title, wx.ICON_ERROR)
+
+
+# ---------- MAIN ENTRY POINT ----------
+
+if __name__ == "__main__":
+    # Check for required packages
+    try:
+        import wx
+    except ImportError:
+        print("wxPython is not installed. Install with: pip install wxPython")
+        exit(1)
+    
+    try:
+        from PIL import Image
+    except ImportError:
+        print("Pillow is not installed. Install with: pip install Pillow")
+        exit(1)
+    
+    try:
+        from google import genai
+    except ImportError:
+        print("Google Generative AI is not installed. Install with: pip install google-generativeai")
+        exit(1)
+    
+    try:
+        import cv2
+    except ImportError:
+        print("OpenCV is not installed. Install with: pip install opencv-python")
+        exit(1)
+    
+    print("=" * 50)
+    print("CALORIESCAN - AI Powered Calorie Estimator")
+    print("=" * 50)
+    print(f"CSV Database: {CSV_PATH}")
+    print(f"Logo: {LOGO_PATH}")
+    print(f"AI Model: {MODEL_NAME}")
+    print("=" * 50)
+    
+    # Check if CSV file exists
+    if not os.path.exists(CSV_PATH):
+        print(f"'{CSV_PATH}' not found. Creating sample CSV...")
+        create_sample_csv()
+    
+    # Load food data
+    FOOD_DB = load_food_data(CSV_PATH)
+    
+    if not FOOD_DB:
+        print("ERROR: Could not load food data.")
+        exit(1)
+    
+    print("=" * 50)
+    
+    # Start the application
+    app = wx.App()
+    frame = CalorieApp()
+    app.MainLoop()
